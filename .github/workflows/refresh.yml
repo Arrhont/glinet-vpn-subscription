@@ -1,0 +1,87 @@
+name: Refresh GL.iNet subscription
+
+on:
+  schedule:
+    - cron: '27 2 * * *'
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/refresh.yml
+
+permissions:
+  contents: write
+
+concurrency:
+  group: refresh-subscription
+
+jobs:
+  refresh:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: main
+
+      - name: Fetch and validate all three sources
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          from ipaddress import IPv4Network
+          from pathlib import Path
+          import re
+          from urllib.request import urlopen
+
+          sources = (
+              ("Russia Inside (Kvas)", "https://raw.githubusercontent.com/itdoginfo/allow-domains/main/Russia/inside-kvas.lst"),
+              ("Telegram IPv4", "https://raw.githubusercontent.com/itdoginfo/allow-domains/main/Subnets/IPv4/telegram.lst"),
+              ("KinoPub", "https://raw.githubusercontent.com/zerikc/router/main/07-kinopub.txt"),
+          )
+          label = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
+          domain = re.compile(rf"(?:{label}\.)+{label}")
+          entries = {}
+
+          for name, url in sources:
+              with urlopen(url, timeout=30) as response:
+                  lines = response.read().decode("utf-8-sig").splitlines()
+
+              count = 0
+              for number, line in enumerate(lines, start=1):
+                  entry = line.strip().lower()
+                  if not entry or entry.startswith("#"):
+                      continue
+
+                  try:
+                      if name == "Telegram IPv4":
+                          if "/" not in entry:
+                              raise ValueError("expected an IPv4 CIDR")
+                          entry = str(IPv4Network(entry))
+                      elif len(entry) > 253 or not domain.fullmatch(entry):
+                          raise ValueError("expected a domain")
+                  except ValueError as error:
+                      raise SystemExit(f"{name}, line {number}: {error}") from error
+
+                  entries[entry] = None
+                  count += 1
+
+              if not count:
+                  raise SystemExit(f"{name}: source contains no entries")
+              print(f"{name}: {count} entries")
+
+          Path("subscription.txt").write_text("\n".join(entries) + "\n", encoding="utf-8")
+          print(f"Combined: {len(entries)} unique entries")
+          PY
+
+      - name: Publish changes
+        shell: bash
+        run: |
+          git add -- subscription.txt
+          if git diff --cached --quiet -- subscription.txt; then
+            echo "Subscription is up to date"
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "Refresh subscription"
+          git push origin HEAD:main
